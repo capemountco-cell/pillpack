@@ -43,17 +43,50 @@ final class PillpackUITests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
         search.typeText("Testamol")
-        app.buttons["add.manual"].tap()
+        dismissKeyboard(app)
+        let manual = app.buttons["add.manual"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 5))
+        scrollIntoView(manual, in: app)
+        manual.tap()
+
         let review = app.buttons["add.review"]
-        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        XCTAssertTrue(review.waitForExistence(timeout: 5), "Details step did not open\n\(app.debugDescription)")
+        dismissKeyboard(app)
+        scrollIntoView(review, in: app)
+        XCTAssertTrue(review.isEnabled, "Review is disabled: draft not valid\n\(app.debugDescription)")
         review.tap()
-        let confirm = app.switches["review.confirm"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
-        // Toggles in Lists need a tap on the switch itself.
-        confirm.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        app.buttons["review.save"].tap()
-        app.buttons["tab.meds"].tap()
-        XCTAssertTrue(app.buttons["med.Testamol"].waitForExistence(timeout: 5) || app.staticTexts["Testamol"].waitForExistence(timeout: 2))
+
+        let confirm = app.descendants(matching: .any)["review.confirm"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 8), "Confirm step did not open\n\(app.debugDescription)")
+        scrollIntoView(confirm, in: app)
+        let toggle = app.switches["review.confirm"].exists ? app.switches["review.confirm"] : confirm
+        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        let save = app.buttons["review.save"]
+        if !save.isEnabled { toggle.tap() }
+        XCTAssertTrue(save.isEnabled, "Save still disabled after confirming\n\(app.debugDescription)")
+        save.tap()
+
+        let medsTab = app.buttons["tab.meds"]
+        XCTAssertTrue(medsTab.waitForExistence(timeout: 8))
+        medsTab.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["med.Testamol"].waitForExistence(timeout: 8) || app.staticTexts["Testamol"].exists,
+                      "Saved medication not listed\n\(app.debugDescription)")
+    }
+
+    private func dismissKeyboard(_ app: XCUIApplication) {
+        guard app.keyboards.count > 0 else { return }
+        for label in ["Return", "return", "Done", "Search", "search"] where app.keyboards.buttons[label].exists {
+            app.keyboards.buttons[label].tap()
+            return
+        }
+    }
+
+    private func scrollIntoView(_ element: XCUIElement, in app: XCUIApplication) {
+        var tries = 0
+        while !element.isHittable && tries < 5 {
+            app.swipeUp()
+            tries += 1
+        }
     }
 
     func testJournalCheckIn() {
