@@ -66,6 +66,8 @@ jobs:
   ios:
     name: Build, test and package (Xcode)
     runs-on: macos-15-intel
+    permissions:
+      contents: write
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -168,6 +170,17 @@ jobs:
             tail -80 ../xcode-test.log
             exit "$status"
           fi
+
+      - name: Publish green build as pre-release
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=pillpack-ios-latest
+          gh release delete "$TAG" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
+          gh release create "$TAG" Pillpack.ipa --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "Pillpack iOS (latest green build)" \
+            --notes "Unsigned build of ${GITHUB_SHA::7} from ${GITHUB_REF_NAME}. All tests passed. Re-sign to install (see ios/README.md). Not medical advice."
 
       - if: always()
         uses: actions/upload-artifact@v4

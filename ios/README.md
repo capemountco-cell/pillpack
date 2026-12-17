@@ -26,7 +26,7 @@ Set your team under Signing & Capabilities for both targets to run on a device.
 
 ## Getting the app onto an iPhone (sideloading)
 
-Each CI run uploads `Pillpack-ipa`, which contains an unsigned `Pillpack.ipa` (ad-hoc signed only, so it carries its entitlements). To install it you have to re-sign it with your own Apple ID:
+Each green CI run publishes `Pillpack.ipa` to the [pillpack-ios-latest pre-release](https://github.com/capemountco-cell/pillpack/releases/tag/pillpack-ios-latest) and also uploads the `Pillpack-ipa` artifact, which contains an unsigned `Pillpack.ipa` (ad-hoc signed only, so it carries its entitlements). To install it you have to re-sign it with your own Apple ID:
 
 - **Sideloadly or AltStore** with a free Apple ID: the app installs for 7 days. Free accounts can't use **Sign in with Apple**, so use email sign-in instead. App Groups are rewritten by the tool. If the widget can't see data, open the app once and refresh the widget.
 - **A paid developer account**: re-sign with your team (for example with `fastlane resign`), or build from Xcode. Register the App Group `group.com.capemount.pillpack` and the capabilities below, or change the bundle IDs and group in `project.yml`.
