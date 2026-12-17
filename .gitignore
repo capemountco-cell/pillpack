@@ -30,3 +30,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# iOS
+ios/.build/
+ios/*.xcodeproj/
+ios/build/
+*.ipa
+xcuserdata/
+DerivedData/

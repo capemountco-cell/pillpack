@@ -1,0 +1,201 @@
+name: Pillpack iOS
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["ios/**", "backend/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", "backend/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-tests:
+    name: Core logic (Swift on Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.1-noble
+    steps:
+      - uses: actions/checkout@v4
+      - name: swift test
+        working-directory: ios
+        run: swift test 2>&1 | tee ../core-tests.log
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: core-tests-log, path: core-tests.log }
+
+  edge-function:
+    name: Edge Function (Deno)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with: { deno-version: v2.x }
+      - working-directory: backend/supabase/functions/pillpack-api
+        run: |
+          echo '{"nodeModulesDir":"auto"}' > deno.json
+          deno check index.ts
+          deno test --allow-all lib_test.ts
+
+  database:
+    name: Database schema and RLS (Postgres 17)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: pw }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      PGPASSWORD: pw
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply migrations and run isolation tests
+        run: |
+          set -e
+          for f in backend/supabase/tests/supabase_stub.sql \
+                   backend/supabase/migrations/20261217120000_pillpack_schema.sql \
+                   backend/supabase/migrations/20261217130000_pillpack_schedule_history.sql \
+                   backend/supabase/tests/rls_isolation_test.sql; do
+            echo "== $f"
+            psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+  ios:
+    name: Build, test and package (Xcode)
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v beta | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Generate project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Type-check app and widget sources (reports every error at once)
+        working-directory: ios
+        continue-on-error: true
+        run: |
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          for target in app widget; do
+            if [ $target = app ]; then
+              FILES=$(find Pillpack PillpackKit Shared -name '*.swift'); FLAGS="-parse-as-library"
+            else
+              FILES=$(find PillpackWidgets PillpackKit Shared -name '*.swift'); FLAGS="-D WIDGET_EXTENSION -parse-as-library"
+            fi
+            echo "== $target"
+            xcrun swiftc -typecheck -sdk "$SDK" -target "$ARCH-apple-ios17.0-simulator" -swift-version 5 $FLAGS $FILES > ../typecheck-$target.log 2>&1 || true
+            grep -E "error: " ../typecheck-$target.log | sed "s|$PWD/||" | sort -u | head -150 | while IFS= read -r line; do echo "::error::[$target] $line"; done
+            grep -cE "error: " ../typecheck-$target.log || true
+          done
+
+      - name: Pick a simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys, re
+          d = json.load(sys.stdin)["devices"]
+          best = None
+          for runtime, devs in d.items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m: continue
+              v = (int(m.group(1)), int(m.group(2)))
+              for dev in devs:
+                  if dev["name"].startswith("iPhone") and dev.get("isAvailable", True):
+                      if best is None or v > best[0]: best = (v, dev["udid"], dev["name"])
+          print(best[1]); print(best, file=sys.stderr)
+          ')
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$UDID" || true
+
+      - name: Release build (device, unsigned)
+        working-directory: ios
+        run: |
+          status=0
+          xcodebuild build -project Pillpack.xcodeproj -scheme Pillpack -configuration Release \
+            -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" > ../xcode-release.log 2>&1 || status=$?
+          grep -E "\*\* BUILD" ../xcode-release.log || true
+          if [ "$status" -ne 0 ]; then
+            grep -E "error: " ../xcode-release.log | sort -u | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -60 ../xcode-release.log
+            exit "$status"
+          fi
+
+      - name: Package .ipa
+        working-directory: ios
+        run: |
+          set -e
+          APP=build/dd/Build/Products/Release-iphoneos/Pillpack.app
+          test -d "$APP"
+          # Ad-hoc signatures carry the entitlements so sideloading tools re-sign with the right capabilities.
+          codesign --force --sign - --entitlements PillpackWidgets/PillpackWidgets.entitlements "$APP/PlugIns/PillpackWidgets.appex"
+          codesign --force --sign - --entitlements Pillpack/Resources/Pillpack.entitlements "$APP"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qry ../Pillpack.ipa Payload
+          ls -la ../Pillpack.ipa
+          unzip -l ../Pillpack.ipa | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pillpack-ipa
+          path: Pillpack.ipa
+          if-no-files-found: error
+
+      - name: Unit and UI tests (simulator)
+        working-directory: ios
+        run: |
+          status=0
+          xcodebuild test -project Pillpack.xcodeproj -scheme Pillpack \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -resultBundlePath ../TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO > ../xcode-test.log 2>&1 || status=$?
+          grep -E "Test Case .*(passed|failed)|\*\* TEST|Executed [0-9]+ test" ../xcode-test.log || true
+          if [ "$status" -ne 0 ]; then
+            grep -E "error: |failed \(" ../xcode-test.log | sort -u | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -80 ../xcode-test.log
+            exit "$status"
+          fi
+
+      - name: Publish green build as pre-release
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=pillpack-ios-latest
+          gh release delete "$TAG" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
+          gh release create "$TAG" Pillpack.ipa --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "Pillpack iOS (latest green build)" \
+            --notes "Unsigned build of ${GITHUB_SHA::7} from ${GITHUB_REF_NAME}. All tests passed. Re-sign to install (see ios/README.md). Not medical advice."
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcode-logs
+          path: |
+            xcode-test.log
+            xcode-release.log
+            typecheck-app.log
+            typecheck-widget.log
+          if-no-files-found: ignore
+
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults.xcresult
+          if-no-files-found: ignore
