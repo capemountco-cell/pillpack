@@ -87,3 +87,46 @@ export function sanitizeStats(input: unknown, depth = 0): unknown {
   }
   return null;
 }
+
+// ---------------------------------------------------------------------------- OpenAI request
+
+export const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
+
+/**
+ * Chat Completions body with strict JSON-schema output. `store: false` asks OpenAI not to keep the
+ * completion for later retrieval; only sanitised statistics are ever included.
+ */
+export function openAIRequestBody(model: string, kind: string, stats: unknown) {
+  return {
+    model,
+    store: false,
+    max_completion_tokens: 4000,
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "pillpack_summary", strict: true, schema: AI_OUTPUT_SCHEMA },
+    },
+    messages: [
+      { role: "system", content: aiSystemPrompt },
+      { role: "user", content: `Task: ${kind}\n\nStatistics (JSON, computed on the person's phone):\n${JSON.stringify(stats)}` },
+    ],
+  };
+}
+
+export type OpenAIResult =
+  | { ok: true; parsed: unknown; model: string }
+  | { ok: false; reason: "refused" | "truncated" | "bad_output" };
+
+/** Reads a Chat Completions response: handles refusals, truncation and invalid JSON. */
+export function parseOpenAIResponse(data: unknown): OpenAIResult {
+  const d = data as { model?: string; choices?: Array<{ finish_reason?: string; message?: { content?: string | null; refusal?: string | null } }> };
+  const choice = d?.choices?.[0];
+  if (!choice?.message) return { ok: false, reason: "bad_output" };
+  if (choice.message.refusal) return { ok: false, reason: "refused" };
+  if (choice.finish_reason === "length") return { ok: false, reason: "truncated" };
+  if (choice.finish_reason === "content_filter") return { ok: false, reason: "refused" };
+  try {
+    return { ok: true, parsed: JSON.parse(choice.message.content ?? ""), model: d.model ?? "" };
+  } catch {
+    return { ok: false, reason: "bad_output" };
+  }
+}

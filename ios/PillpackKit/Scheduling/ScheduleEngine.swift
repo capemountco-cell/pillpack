@@ -101,8 +101,37 @@ public enum ScheduleEngine {
         return day.startDate(in: calendar).addingTimeInterval(TimeInterval(time.minutesFromMidnight * 60))
     }
 
+    /// The medication split into one spec per schedule version, each limited to its own days.
+    public static func segments(_ med: MedicationSpec) -> [MedicationSpec] {
+        guard !med.scheduleHistory.isEmpty else { return [med] }
+        var out: [MedicationSpec] = []
+        var from: LocalDate? = med.startDate
+        func segment(_ schedule: DoseSchedule, from: LocalDate?, until: LocalDate?) -> MedicationSpec? {
+            var s = med
+            s.scheduleHistory = []
+            s.schedule = schedule
+            // Keep the original anchor so intervals and alternating amounts do not shift.
+            if s.schedule.anchorDate == nil { s.schedule.anchorDate = med.startDate }
+            s.startDate = from
+            if let until { s.endDate = med.endDate.map { min($0, until) } ?? until }
+            if let a = s.startDate, let b = s.endDate, b < a { return nil }
+            return s
+        }
+        for v in med.scheduleHistory.sorted(by: { $0.until < $1.until }) {
+            if let s = segment(v.schedule, from: from, until: v.until) { out.append(s) }
+            let next = v.until.adding(days: 1)
+            from = from.map { max($0, next) } ?? next
+        }
+        if let s = segment(med.schedule, from: from, until: nil) { out.append(s) }
+        return out
+    }
+
     /// All doses for one medication whose scheduled instant falls in [start, end).
     public static func occurrences(for med: MedicationSpec, from start: Date, to end: Date, calendar base: Calendar) -> [DoseOccurrence] {
+        if !med.scheduleHistory.isEmpty {
+            guard !med.isArchived else { return [] }
+            return segments(med).flatMap { occurrences(for: $0, from: start, to: end, calendar: base) }.sorted { $0.scheduledAt < $1.scheduledAt }
+        }
         guard med.isScheduled, !med.isArchived, start < end else { return [] }
         let cal = calendar(for: med.schedule, base: base)
         // Pad by a day on each side: in a fixed time zone the local day can differ from the device's.

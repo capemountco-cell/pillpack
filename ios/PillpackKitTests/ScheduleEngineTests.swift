@@ -154,3 +154,40 @@ final class ScheduleEngineTests: XCTestCase {
         XCTAssertEqual(DoseSchedule.everyHours(8, from: DoseTime(hour: 6, minute: 0)).map(\.label), ["06:00", "14:00", "22:00"])
     }
 }
+
+final class ScheduleHistoryTests: XCTestCase {
+    func testChangingScheduleKeepsPastDays() {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        let start = LocalDate(year: 2026, month: 12, day: 1)
+        var med = MedicationSpec(name: "A", startDate: start, schedule: DoseSchedule(times: [DoseTime(hour: 8, minute: 0)]))
+        let today = LocalDate(year: 2026, month: 12, day: 11)
+        med.changeSchedule(to: DoseSchedule(times: [DoseTime(hour: 9, minute: 0), DoseTime(hour: 21, minute: 0)]), today: today)
+        XCTAssertEqual(med.scheduleHistory.count, 1)
+        let occ = ScheduleEngine.occurrences(for: med, from: start.startDate(in: c), to: today.adding(days: 2).startDate(in: c), calendar: c)
+        XCTAssertEqual(occ.filter { $0.day < today }.count, 10)
+        XCTAssertTrue(occ.filter { $0.day < today }.allSatisfy { $0.time.hour == 8 })
+        XCTAssertEqual(occ.filter { $0.day >= today }.map(\.time.hour), [9, 21, 9, 21])
+        // A second edit on the same day does not add another version.
+        med.changeSchedule(to: DoseSchedule(times: [DoseTime(hour: 10, minute: 0)]), today: today)
+        XCTAssertEqual(med.scheduleHistory.count, 1)
+        XCTAssertTrue(ScheduleEngine.occurrences(for: med, from: start.startDate(in: c), to: today.startDate(in: c), calendar: c).allSatisfy { $0.time.hour == 8 })
+    }
+
+    func testIntervalAnchorSurvivesChange() {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        let start = LocalDate(year: 2026, month: 1, day: 1)
+        var med = MedicationSpec(name: "A", startDate: start, schedule: DoseSchedule(kind: .interval, intervalDays: 2))
+        med.changeSchedule(to: DoseSchedule(kind: .interval, times: [DoseTime(hour: 20, minute: 0)], intervalDays: 2), today: start.adding(days: 5))
+        let occ = ScheduleEngine.occurrences(for: med, from: start.startDate(in: c), to: start.adding(days: 10).startDate(in: c), calendar: c)
+        XCTAssertEqual(occ.map { start.days(until: $0.day) }, [0, 2, 4, 6, 8])
+    }
+
+    func testNewMedicationEditedOnStartDayHasNoHistory() {
+        let today = LocalDate(year: 2026, month: 12, day: 17)
+        var med = MedicationSpec(name: "A", startDate: today)
+        med.changeSchedule(to: DoseSchedule(times: [DoseTime(hour: 9, minute: 0)]), today: today)
+        XCTAssertTrue(med.scheduleHistory.isEmpty)
+    }
+}

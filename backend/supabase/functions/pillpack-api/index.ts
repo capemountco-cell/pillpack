@@ -5,6 +5,7 @@
 //   POST { "action": "products", "query": "sertraline" }         RxNorm products with strength/form
 //   POST { "action": "ndc",      "code": "300937180567" }        barcode / NDC -> product (openFDA NDC directory)
 //   POST { "action": "label",    "rxcui": "312940", "name": "" } FDA label sections (openFDA, DailyMed link)
+//   POST { "action": "imprint",  "imprint": "L484" }          possible matches (unverified)
 //   POST { "action": "interactions", "items": [{rxcui,name}] }   screening via a configured provider + label mentions
 //   POST { "action": "ai_summary", ... }                         signed-in + consent: narrate on-device statistics
 //   POST { "action": "delete_account", "delete_login": bool }    signed-in: remove all Pillpack data and photos
@@ -14,24 +15,27 @@
 // person opted in, and are rate limited per person per day.
 
 import postgres from "npm:postgres@3.4.5";
-import Anthropic from "npm:@anthropic-ai/sdk@1.22.0";
 import {
   dailyMedURL,
   extractLabel,
   findMentions,
+  imprintSearch,
   ndcCandidates,
   normalizeQuery,
   parseApproximate,
+  parseImprintResults,
   parseIngredients,
   parseRxNormDrugs,
 } from "./lib.ts";
-import { aiSystemPrompt, AI_OUTPUT_SCHEMA, sanitizeStats, validateAIOutput } from "./ai.ts";
+import { OPENAI_URL, openAIRequestBody, parseOpenAIResponse, sanitizeStats, validateAIOutput } from "./ai.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const DB_URL = Deno.env.get("SUPABASE_DB_URL")!;
-const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
+// Dedicated OpenAI project key for Pillpack only (set in Supabase Edge Function secrets).
+const OPENAI_KEY = Deno.env.get("PILLPACK_OPENAI_API_KEY") ?? "";
+const OPENAI_MODEL = Deno.env.get("PILLPACK_OPENAI_MODEL") || "gpt-5-mini";
 const DRUGBANK_KEY = Deno.env.get("PILLPACK_DRUGBANK_API_KEY") ?? "";
 
 const RXNAV = "https://rxnav.nlm.nih.gov/REST";
@@ -211,6 +215,20 @@ async function labelFor(rxcui: string | undefined, name: string | undefined) {
   });
 }
 
+async function imprintLookup(imprint: unknown) {
+  const search = imprintSearch(imprint);
+  if (!search) return { results: [], reason: "Enter the letters and numbers printed on the pill." };
+  return cached(`imprint:${search}`, 30, async () => {
+    const data = await getJSON(`${OPENFDA}/label.json?search=${search}&limit=25`);
+    return {
+      results: parseImprintResults(data),
+      source: SOURCE_OPENFDA,
+      disclaimer:
+        "Possible matches only. Different products can share an imprint. Compare with your pharmacy label and ask your pharmacist before relying on this.",
+    };
+  });
+}
+
 async function ingredientsFor(rxcui: string | undefined, fallback: string): Promise<string[]> {
   if (!rxcui) return [fallback];
   const names = await cached(`ingredients:${rxcui}`, 60, async () =>
@@ -284,7 +302,7 @@ async function interactions(items: Array<{ rxcui?: string; name: string }>) {
 // ---------------------------------------------------------------------------- AI narrative
 
 async function aiSummary(user: { id: string }, body: Record<string, unknown>) {
-  if (!ANTHROPIC_KEY) throw new HttpError(503, "ai_unavailable", "AI summaries are not configured on this server.");
+  if (!OPENAI_KEY) throw new HttpError(503, "ai_unavailable", "AI summaries are not configured on this server.");
   const consentVersion = typeof body.consent_version === "string" ? body.consent_version.slice(0, 32) : "";
   if (!consentVersion) throw new HttpError(403, "consent_required", "Turn on AI summaries in Privacy settings first.");
 
@@ -303,28 +321,28 @@ async function aiSummary(user: { id: string }, body: Record<string, unknown>) {
   const stats = sanitizeStats(body.stats);
   const kind = body.kind === "monthly_summary" ? "monthly_summary" : body.kind === "appointment_questions" ? "appointment_questions" : "weekly_summary";
 
-  const client = new Anthropic({ apiKey: ANTHROPIC_KEY });
-  const response = await client.beta.messages.create({
-    model: "claude-opus-5-5",
-    max_tokens: 4000,
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    output_config: { effort: "low", format: { type: "json_schema", schema: AI_OUTPUT_SCHEMA } },
-    system: aiSystemPrompt,
-    messages: [{ role: "user", content: `Task: ${kind}\n\nStatistics (JSON, computed on the person's phone):\n${JSON.stringify(stats)}` }],
-  } as never) as unknown as { stop_reason: string; content: Array<{ type: string; text?: string }>; model: string };
-
-  if (response.stop_reason === "refusal") throw new HttpError(422, "ai_declined", "The AI service declined to summarise this data.");
-  const text = response.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
+  const res = await fetch(OPENAI_URL, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${OPENAI_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify(openAIRequestBody(OPENAI_MODEL, kind, stats)),
+    signal: AbortSignal.timeout(90_000),
+  }).catch(() => null);
+  if (!res) throw new HttpError(504, "ai_timeout", "The AI service did not answer in time. Your statistics are unaffected.");
+  if (!res.ok) {
+    // Never log the request (it contains health statistics); the status code is enough.
+    console.warn(`openai status ${res.status}`);
+    const code = res.status === 429 ? 503 : 502;
+    throw new HttpError(code, "ai_unavailable", "The AI service is unavailable right now. Your statistics are unaffected.");
+  }
+  const result = parseOpenAIResponse(await res.json());
+  if (!result.ok) {
+    if (result.reason === "refused") throw new HttpError(422, "ai_declined", "The AI service declined to summarise this data.");
     throw new HttpError(502, "ai_bad_output", "The AI summary could not be read. Your statistics are unaffected.");
   }
+  const parsed = result.parsed;
   const output = validateAIOutput(parsed);
   if (!output) throw new HttpError(502, "ai_bad_output", "The AI summary did not pass safety checks and was discarded.");
-  return { ...output, model: response.model, method: "ai_narrative", generated_at: new Date().toISOString() };
+  return { ...output, model: result.model, method: "ai_narrative", generated_at: new Date().toISOString() };
 }
 
 // ---------------------------------------------------------------------------- account deletion
@@ -389,7 +407,7 @@ Deno.serve(async (req) => {
     switch (body.action) {
       case "status":
         return json({
-          ai_available: Boolean(ANTHROPIC_KEY),
+          ai_available: Boolean(OPENAI_KEY),
           interaction_screening: DRUGBANK_KEY ? "DrugBank" : null,
           signed_in: Boolean(user),
         });
@@ -405,6 +423,9 @@ Deno.serve(async (req) => {
       case "label":
         await rateLimit(user, req, "lookup", LOOKUP_PER_MINUTE);
         return json(await labelFor(typeof body.rxcui === "string" ? body.rxcui : undefined, normalizeQuery(body.name) || undefined));
+      case "imprint":
+        await rateLimit(user, req, "lookup", LOOKUP_PER_MINUTE);
+        return json(await imprintLookup(body.imprint));
       case "interactions":
         await rateLimit(user, req, "lookup", 20);
         return json(await interactions(Array.isArray(body.items) ? body.items : []));

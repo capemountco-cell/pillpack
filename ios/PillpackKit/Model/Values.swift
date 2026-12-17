@@ -325,6 +325,18 @@ public enum ListFormatterLite {
     }
 }
 
+/// A schedule that applied up to and including `until`. Keeping these means changing a schedule
+/// never rewrites history: past days are always judged against the schedule in force then.
+public struct ScheduleVersion: Codable, Hashable, Sendable {
+    public var schedule: DoseSchedule
+    public var until: LocalDate
+
+    public init(schedule: DoseSchedule, until: LocalDate) {
+        self.schedule = schedule
+        self.until = until
+    }
+}
+
 /// Per-medication reminder preferences.
 public struct ReminderSettings: Codable, Hashable, Sendable {
     public var enabled: Bool
@@ -359,6 +371,8 @@ public struct MedicationSpec: Hashable, Sendable, Identifiable {
     public var lowStockDays: Int
     public var foodInstruction: FoodInstruction
     public var colorHex: String
+    /// Earlier schedules, oldest first.
+    public var scheduleHistory: [ScheduleVersion]
 
     public init(
         id: UUID = UUID(),
@@ -376,7 +390,8 @@ public struct MedicationSpec: Hashable, Sendable, Identifiable {
         inventoryEnabled: Bool = false,
         lowStockDays: Int = 7,
         foodInstruction: FoodInstruction = .none,
-        colorHex: String = "#F4A7B9"
+        colorHex: String = "#F4A7B9",
+        scheduleHistory: [ScheduleVersion] = []
     ) {
         self.id = id
         self.name = name
@@ -394,6 +409,20 @@ public struct MedicationSpec: Hashable, Sendable, Identifiable {
         self.lowStockDays = lowStockDays
         self.foodInstruction = foodInstruction
         self.colorHex = colorHex
+        self.scheduleHistory = scheduleHistory
+    }
+
+    /// Replaces the schedule from `today` on, keeping the old one for the days before.
+    public mutating func changeSchedule(to new: DoseSchedule, today: LocalDate) {
+        var old = schedule
+        if old.anchorDate == nil { old.anchorDate = startDate }
+        let lastOldDay = today.adding(days: -1)
+        let previousEnd = scheduleHistory.last?.until
+        let oldEverApplied = (startDate.map { $0 <= lastOldDay } ?? true) && (previousEnd.map { $0 < lastOldDay } ?? true)
+        if oldEverApplied && old != new {
+            scheduleHistory.append(ScheduleVersion(schedule: old, until: lastOldDay))
+        }
+        schedule = new
     }
 
     public var isScheduled: Bool { !isPRN && schedule.kind != .asNeeded && !schedule.normalizedTimes.isEmpty }

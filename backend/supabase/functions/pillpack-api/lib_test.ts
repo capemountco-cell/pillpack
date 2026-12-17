@@ -1,5 +1,7 @@
 import { assertEquals, assert } from "jsr:@std/assert@1";
 import {
+  imprintSearch,
+  parseImprintResults,
   cleanLabelText,
   dailyMedURL,
   extractLabel,
@@ -104,4 +106,41 @@ Deno.test("statistics are stripped of free text before reaching the model", () =
   assertEquals(s.adherence, 0.912);
   assertEquals("note" in s, false);
   assertEquals(JSON.stringify(s).includes("secret"), false);
+});
+
+Deno.test("imprintSearch builds an AND query of imprint tokens only", () => {
+  assertEquals(imprintSearch("l484"), "spl_product_data_elements:L484");
+  assertEquals(imprintSearch("M 30"), "spl_product_data_elements:M+AND+spl_product_data_elements:30");
+  assertEquals(imprintSearch("\"; drop"), "spl_product_data_elements:DROP");
+  assertEquals(imprintSearch(""), null);
+  assertEquals(imprintSearch("a"), null);
+});
+
+Deno.test("parseImprintResults de-duplicates by name and maker", () => {
+  const r = parseImprintResults({ results: [
+    { set_id: "1", openfda: { brand_name: ["Tylenol"], generic_name: ["ACETAMINOPHEN"], manufacturer_name: ["A"] } },
+    { set_id: "2", openfda: { brand_name: ["Tylenol"], manufacturer_name: ["A"] } },
+    { set_id: "3", openfda: {} },
+  ] });
+  assertEquals(r.length, 1);
+  assertEquals(r[0].set_id, "1");
+});
+
+import { openAIRequestBody, parseOpenAIResponse } from "./ai.ts";
+
+Deno.test("openAIRequestBody uses strict JSON schema and does not store", () => {
+  const b = openAIRequestBody("m", "weekly_summary", { adherence_rate: 0.9 });
+  assertEquals(b.store, false);
+  assertEquals(b.response_format.json_schema.strict, true);
+  assertEquals(b.messages[0].role, "system");
+  assertEquals(b.messages[1].content.includes("0.9"), true);
+});
+
+Deno.test("parseOpenAIResponse handles success, refusal, truncation and bad JSON", () => {
+  const ok = parseOpenAIResponse({ model: "m1", choices: [{ finish_reason: "stop", message: { content: '{"title":"t"}' } }] });
+  assertEquals(ok, { ok: true, parsed: { title: "t" }, model: "m1" });
+  assertEquals(parseOpenAIResponse({ choices: [{ message: { content: null, refusal: "no" } }] }), { ok: false, reason: "refused" });
+  assertEquals(parseOpenAIResponse({ choices: [{ finish_reason: "length", message: { content: "{" } }] }), { ok: false, reason: "truncated" });
+  assertEquals(parseOpenAIResponse({ choices: [{ finish_reason: "stop", message: { content: "nope" } }] }), { ok: false, reason: "bad_output" });
+  assertEquals(parseOpenAIResponse({}), { ok: false, reason: "bad_output" });
 });

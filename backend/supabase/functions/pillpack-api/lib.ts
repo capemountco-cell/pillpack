@@ -184,3 +184,35 @@ export function parseIngredients(json: unknown): string[] {
 export function normalizeQuery(q: unknown): string {
   return String(q ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
 }
+
+// Imprint identification: openFDA indexes each label's "SPL product data elements", which lists
+// ingredients and the imprint code (colour and shape words are not indexed, so they cannot narrow
+// the search; the app shows them to the person for comparison). Results are possible matches only:
+// many products share an imprint, and the person must confirm against the pill and the label.
+export function imprintSearch(imprint: unknown): string | null {
+  const code = String(imprint ?? "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9 ]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0)
+    .slice(0, 4);
+  if (!code.length || code.join("").length < 2) return null;
+  return code.map((t) => `spl_product_data_elements:${t}`).join("+AND+");
+}
+
+export function parseImprintResults(data: unknown): Array<{ name: string; generic_name?: string; rxcui?: string; set_id?: string; manufacturer?: string }> {
+  const results = (data as { results?: Array<Record<string, unknown>> } | null)?.results ?? [];
+  const out: Array<{ name: string; generic_name?: string; rxcui?: string; set_id?: string; manufacturer?: string }> = [];
+  const seen = new Set<string>();
+  for (const r of results) {
+    const o = (r.openfda ?? {}) as Record<string, string[] | undefined>;
+    const name = o.brand_name?.[0] ?? o.generic_name?.[0];
+    if (!name) continue;
+    const key = `${name}|${o.manufacturer_name?.[0] ?? ""}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name, generic_name: o.generic_name?.[0], rxcui: o.rxcui?.[0], set_id: r.set_id as string | undefined, manufacturer: o.manufacturer_name?.[0] });
+  }
+  return out.slice(0, 15);
+}
