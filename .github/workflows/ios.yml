@@ -83,6 +83,24 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
+      - name: Type-check app and widget sources (reports every error at once)
+        working-directory: ios
+        continue-on-error: true
+        run: |
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          for target in app widget; do
+            if [ $target = app ]; then
+              FILES=$(find Pillpack PillpackKit Shared -name '*.swift'); FLAGS="-parse-as-library"
+            else
+              FILES=$(find PillpackWidgets PillpackKit Shared -name '*.swift'); FLAGS="-D WIDGET_EXTENSION -parse-as-library"
+            fi
+            echo "== $target"
+            xcrun swiftc -typecheck -sdk "$SDK" -target "$ARCH-apple-ios17.0-simulator" -swift-version 5 $FLAGS $FILES > ../typecheck-$target.log 2>&1 || true
+            grep -E "error: " ../typecheck-$target.log | sed "s|$PWD/||" | sort -u | head -150 | while IFS= read -r line; do echo "::error::[$target] $line"; done
+            grep -cE "error: " ../typecheck-$target.log || true
+          done
+
       - name: Pick a simulator
         id: sim
         run: |
@@ -158,6 +176,8 @@ jobs:
           path: |
             xcode-test.log
             xcode-release.log
+            typecheck-app.log
+            typecheck-widget.log
           if-no-files-found: ignore
 
       - if: failure()
