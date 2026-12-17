@@ -26,8 +26,8 @@ struct AddMedicationFlow: View {
                 .navigationDestination(for: Step.self) { step in
                     switch step {
                     case .products(let name): ProductPicker(name: name, draft: $draft) { path.append(.details) }
-                    case .details: details
-                    case .review: ReviewStep(draft: draft) { save() }
+                    case .details: DetailsStep(draft: $draft, notice: notice) { path.append(.review) }
+                    case .review: ReviewStep(draft: $draft) { save() }
                     }
                 }
         }
@@ -199,23 +199,6 @@ struct AddMedicationFlow: View {
         path.append(.details)
     }
 
-    // MARK: Step 3: details
-
-    private var details: some View {
-        VStack(spacing: 0) {
-            if let notice { StatusBanner(kind: .info, text: notice).padding(.horizontal, 16).padding(.top, 8) }
-            MedicationFormView(draft: $draft, isNew: true)
-            Button("Review") { path.append(.review) }
-                .buttonStyle(ChunkyButtonStyle.primary)
-                .disabled(!draft.isValid)
-                .padding(16)
-                .accessibilityIdentifier("add.review")
-        }
-        .background(Theme.background.ignoresSafeArea())
-        .navigationTitle("Details")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
     private func save() {
         let med = model.repo.addMedication(draft)
         Haptics.success()
@@ -293,8 +276,31 @@ private struct ProductPicker: View {
 }
 
 /// Step 4: confirm. Required before saving.
+/// Step 3: every field. A separate view with a binding, so it always sees the current draft
+/// (views built inside navigationDestination can otherwise keep a stale copy).
+private struct DetailsStep: View {
+    @Binding var draft: MedicationDraft
+    let notice: String?
+    let next: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let notice { StatusBanner(kind: .info, text: notice).padding(.horizontal, 16).padding(.top, 8) }
+            MedicationFormView(draft: $draft, isNew: true)
+            Button("Review", action: next)
+                .buttonStyle(ChunkyButtonStyle.primary)
+                .disabled(!draft.isValid)
+                .padding(16)
+                .accessibilityIdentifier("add.review")
+        }
+        .background(Theme.background.ignoresSafeArea())
+        .navigationTitle("Details")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 private struct ReviewStep: View {
-    let draft: MedicationDraft
+    @Binding var draft: MedicationDraft
     let save: () -> Void
     @State private var confirmed = false
 
